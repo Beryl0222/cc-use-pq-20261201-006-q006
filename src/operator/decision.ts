@@ -2,6 +2,7 @@ import type { Window } from "./geometry.js";
 import { PROBABILITY_SCALE } from "./kernels.js";
 import type { WindowPool } from "./kernels.js";
 import type { Question, Rule } from "./layout.js";
+import type { CurveResult } from "./curve.js";
 
 export interface ChoiceEvidence {
   id: string;
@@ -15,7 +16,15 @@ export interface ChoiceEvidence {
 }
 
 export type DecisionKind = "blank" | "marked" | "review";
-export type ReviewReason = "coverage" | "uncertain" | "close_single" | "too_many_marks";
+export type ReviewReason =
+  | "coverage"
+  | "uncertain"
+  | "close_single"
+  | "too_many_marks"
+  | "curve_ambiguous"
+  | "curve_occlusion"
+  | "curve_evidence"
+  | "curve_resource";
 
 export interface QuestionResult {
   id: string;
@@ -23,6 +32,8 @@ export interface QuestionResult {
   reasons: ReviewReason[];
   marks: string[];
   choices: ChoiceEvidence[];
+  /** 曲线题的完整证据、候选读法与判分；涂格题为 undefined。 */
+  curve?: CurveResult;
 }
 
 function mean(count: number, sum: number): number | null {

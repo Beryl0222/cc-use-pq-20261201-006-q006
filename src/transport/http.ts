@@ -154,6 +154,8 @@ async function route(request: IncomingMessage, service: Workbench): Promise<Repl
         return reply(service.replay(await body(request, true)));
       case "reviews":
         return registered(service.submitReview(await body(request, false)));
+      case "anchor-checks":
+        return reply(service.anchorCheck(await body(request, false)), 200);
       case "profiles":
         return reply(service.profile(await body(request, false)));
     }
@@ -164,6 +166,9 @@ async function route(request: IncomingMessage, service: Workbench): Promise<Repl
     }
     if (collection === "runs" && segment === "pages" && count === 5) {
       return reply(service.page(key, item));
+    }
+    if (collection === "reviews" && count === 5) {
+      return reply(service.reviewDetail(key, segment, item));
     }
     if (count === 3) {
       switch (collection) {

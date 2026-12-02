@@ -1,16 +1,27 @@
 import { choose, digest, id, list, object, reject, unique } from "../contract.js";
-import { checkAlignment, pageEvidenceKey, readPage, readRef } from "../operator/layout.js";
+import { checkAlignment, pageEvidenceKey, readPage, readRef, isCurveQuestion } from "../operator/layout.js";
 import type { Layout, LayoutRef, Page } from "../operator/layout.js";
-import type { DecisionKind } from "../operator/decision.js";
+import type { DecisionKind, ReviewReason } from "../operator/decision.js";
 
 export const LABELS = ["blank", "marked", "review"] as const;
 export const GROUPS = ["clean", "offset", "masked"] as const;
 export type Group = typeof GROUPS[number];
 
+/** 曲线题真值：期望分值、满足项目、判读状态与复核原因，可选人工锚点样页。 */
+export interface CurveLabel {
+  /** 期望整题得分；复核原因类样页可只声明状态与原因。 */
+  score?: number;
+  satisfied?: string[];
+  status?: DecisionKind;
+  reasons?: ReviewReason[];
+  anchor?: { x: number; y: number; verdict?: "sufficient" | "insufficient" | "unsupported" };
+}
+
 export interface Label {
   question: string;
   kind: DecisionKind;
   marks: string[];
+  curve?: CurveLabel;
 }
 
 export interface Sample {
@@ -36,13 +47,66 @@ export interface SuiteSummary {
 
 const MAX_SUITE_PIXELS = 524_288;
 
+function readCurveLabel(value: unknown, path: string): CurveLabel {
+  const row = object(value, path, ["score", "points", "satisfied", "items", "status", "kind", "reasons", "anchor"]);
+  const rawScore = row.score ?? row.points;
+  const label: CurveLabel = {};
+  if (rawScore !== undefined) {
+    label.score = integerLike(rawScore, `${path}.score`, 0, 100_000);
+  }
+  const rawSatisfied = row.satisfied ?? row.items;
+  if (rawSatisfied !== undefined) {
+    label.satisfied = list(rawSatisfied, `${path}.satisfied`, 0, 64)
+      .map((item, index) => id(item, `${path}.satisfied[${index}]`));
+    unique(label.satisfied, item => item, `${path}.satisfied`);
+  }
+  if (row.status !== undefined || row.kind !== undefined) {
+    label.status = choose(row.status ?? row.kind, `${path}.status`, LABELS);
+  }
+  if (row.reasons !== undefined) {
+    label.reasons = list(row.reasons, `${path}.reasons`, 1, 16).map((item, index) =>
+      choose(item, `${path}.reasons[${index}]`, [
+        "coverage", "uncertain", "close_single", "too_many_marks",
+        "curve_ambiguous", "curve_occlusion", "curve_evidence", "curve_resource",
+      ] as const));
+  }
+  if (row.anchor !== undefined) {
+    const anchorRow = object(row.anchor, `${path}.anchor`, ["x", "y", "verdict"]);
+    const x = integerLike(anchorRow.x, `${path}.anchor.x`, 0, 4095);
+    const y = integerLike(anchorRow.y, `${path}.anchor.y`, 0, 4095);
+    const verdict = anchorRow.verdict === undefined
+      ? undefined
+      : choose(anchorRow.verdict, `${path}.anchor.verdict`, ["sufficient", "insufficient", "unsupported"] as const);
+    label.anchor = verdict ? { x, y, verdict } : { x, y };
+  }
+  return label;
+}
+
+function integerLike(value: unknown, path: string, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+    reject(`${path} 应为 ${min} 至 ${max} 之间的整数`);
+  }
+  return value;
+}
+
 function readLabel(value: unknown, path: string): Label {
-  const row = object(value, path, ["question", "kind", "marks"]);
+  const row = object(value, path, ["question", "kind", "marks", "curve"]);
   const kind = choose(row.kind, path + ".kind", LABELS);
-  const marks = list(row.marks, path + ".marks", kind === "marked" ? 1 : 0, kind === "marked" ? 16 : 0)
+  // 曲线题真值用 curve 描述分值与判分，marks 恒为空；涂格题 marked 必须有选项。
+  const curveLabel = row.curve !== undefined ? readCurveLabel(row.curve, `${path}.curve`) : undefined;
+  const marks = list(
+    row.marks ?? [],
+    path + ".marks",
+    kind === "marked" && !curveLabel ? 1 : 0,
+    kind === "marked" ? 16 : 0,
+  )
     .map((item, index) => id(item, `${path}.marks[${index}]`));
   unique(marks, item => item, path + ".marks");
-  return { question: id(row.question, path + ".question"), kind, marks: marks.sort() };
+  const label: Label = { question: id(row.question, path + ".question"), kind, marks: marks.sort() };
+  if (curveLabel) {
+    label.curve = curveLabel;
+  }
+  return label;
 }
 
 export function readSuite(value: unknown): Suite {
@@ -94,9 +158,25 @@ export function characterize(suite: Suite, layout: Layout): SuiteSummary {
       if (!label) {
         reject(`校验页面 ${page.id} 缺少题目 ${question.id} 的真值`);
       }
-      const validChoices = new Set(question.choices.map(choice => choice.id));
-      if (label.marks.length > question.maxMarks || label.marks.some(mark => !validChoices.has(mark))) {
-        reject(`校验页面 ${page.id} 的题目 ${question.id} 真值不符合版式`);
+      if (isCurveQuestion(question)) {
+        if (!label.curve) {
+          reject(`校验页面 ${page.id} 的曲线题 ${question.id} 缺少 curve 真值`);
+        }
+        const total = question.curve.items.reduce((sum, item) => sum + item.points, 0);
+        if (label.curve.score !== undefined && label.curve.score > total) {
+          reject(`校验页面 ${page.id} 的曲线题 ${question.id} 真值分值超过版式总分 ${total}`);
+        }
+        if (label.curve.satisfied) {
+          const itemIds = new Set(question.curve.items.map(item => item.id));
+          if (label.curve.satisfied.some(item => !itemIds.has(item))) {
+            reject(`校验页面 ${page.id} 的曲线题 ${question.id} 真值引用了不存在的判分项目`);
+          }
+        }
+      } else {
+        const validChoices = new Set(question.choices.map(choice => choice.id));
+        if (label.marks.length > question.maxMarks || label.marks.some(mark => !validChoices.has(mark))) {
+          reject(`校验页面 ${page.id} 的题目 ${question.id} 真值不符合版式`);
+        }
       }
       labels[label.kind]++;
     }

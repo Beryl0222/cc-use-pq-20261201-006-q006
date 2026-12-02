@@ -59,7 +59,16 @@ function emptyGroup(): GroupResult {
       review: { blank: 0, marked: 0, review: 0 },
     },
     wrongMarks: 0,
-    reviewReasons: { coverage: 0, uncertain: 0, close_single: 0, too_many_marks: 0 },
+    reviewReasons: {
+      coverage: 0,
+      uncertain: 0,
+      close_single: 0,
+      too_many_marks: 0,
+      curve_ambiguous: 0,
+      curve_occlusion: 0,
+      curve_evidence: 0,
+      curve_resource: 0,
+    },
     unsafeAcceptances: 0,
   };
 }
@@ -83,22 +92,70 @@ function compare(
   for (const reason of candidate.reasons) {
     group.reviewReasons[reason]++;
   }
-  if (actual !== wanted) {
+  let mismatch = actual !== wanted;
+  let expectedDetail = wanted;
+  let actualDetail = actual;
+  if (label.curve && candidate.curve) {
+    const curve = candidate.curve;
+    if (label.curve.score !== undefined && curve.grade.score !== label.curve.score) {
+      mismatch = true;
+      expectedDetail = `curve-score:${label.curve.score}`;
+      actualDetail = `curve-score:${curve.grade.score}`;
+    }
+    if (label.curve.satisfied) {
+      const expectedItems = [...label.curve.satisfied].sort().join(",");
+      const actualItems = [...curve.grade.satisfiedItems].sort().join(",");
+      if (expectedItems !== actualItems) {
+        mismatch = true;
+        expectedDetail = `curve-items:${expectedItems}`;
+        actualDetail = `curve-items:${actualItems}`;
+      }
+    }
+    if (label.curve.status && candidate.kind !== label.curve.status) {
+      mismatch = true;
+      expectedDetail = `curve-status:${label.curve.status}`;
+      actualDetail = `curve-status:${candidate.kind}`;
+    }
+    if (label.curve.reasons) {
+      for (const reason of label.curve.reasons) {
+        if (!candidate.reasons.includes(reason)) {
+          mismatch = true;
+          expectedDetail = `curve-reasons:${label.curve.reasons.join("|")}`;
+          actualDetail = `curve-reasons:${candidate.reasons.join("|")}`;
+        }
+      }
+    }
+    if (label.curve.anchor) {
+      // 锚点样页必须能由当前证据复算出同一结论，不能只证明最高分曲线好看。
+      const anchor = label.curve.anchor;
+      const onEvidence = curve.suggestions.some(suggestion =>
+        Math.abs(suggestion.x - anchor.x) <= 2 && Math.abs(suggestion.y - anchor.y) <= 2)
+        || curve.best.trace?.some(point => Math.abs(point.x - anchor.x) <= 1 && Math.abs(point.y - anchor.y) <= 2)
+        || curve.candidates.some(candidateEntry => candidateEntry.representative.some(point =>
+          Math.abs(point.x - anchor.x) <= 2 && Math.abs(point.y - anchor.y) <= 2));
+      if (!onEvidence) {
+        mismatch = true;
+        expectedDetail = `curve-anchor:${anchor.x},${anchor.y}`;
+        actualDetail = "anchor-not-explained";
+      }
+    }
+  }
+  if (mismatch) {
     group.labelMismatches++;
-    if (label.kind === "marked" && candidate.kind === "marked") {
+    if (!label.curve && label.kind === "marked" && candidate.kind === "marked") {
       group.wrongMarks++;
     }
     if (candidate.kind !== "review") {
       group.unsafeAcceptances++;
     }
     if (examples.length < 24) {
-      examples.push({ page: sampleId, question: label.question, reason: "label", expected: wanted, actual });
+      examples.push({ page: sampleId, question: label.question, reason: "label", expected: expectedDetail, actual: actualDetail });
     }
   }
   // 数值证据、掩码计数、原因和选项顺序都是返回契约的一部分。
   const referenceFingerprint = digest(direct);
-  const mismatch = [candidate, ...alternates].map(digest).find(hash => hash !== referenceFingerprint);
-  if (mismatch) {
+  const kernelMismatch = [candidate, ...alternates].map(digest).find(hash => hash !== referenceFingerprint);
+  if (kernelMismatch) {
     group.kernelMismatches++;
     if (examples.length < 24) {
       examples.push({
@@ -106,7 +163,7 @@ function compare(
         question: label.question,
         reason: "kernel",
         expected: referenceFingerprint,
-        actual: mismatch,
+        actual: kernelMismatch,
       });
     }
   }

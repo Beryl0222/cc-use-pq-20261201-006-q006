@@ -1,0 +1,196 @@
+import { digest } from "../contract.js";
+import { planPages, runPage } from "../operator/execute.js";
+import { GROUPS, LABELS } from "./suite.js";
+export const OPERATOR_VERSION = "box-pool-v1";
+export const QUALIFICATION_VERSION = "three-groups-v1";
+function emptyGroup() {
+    return {
+        pages: 0,
+        questions: 0,
+        labelMismatches: 0,
+        kernelMismatches: 0,
+        confusion: {
+            blank: { blank: 0, marked: 0, review: 0 },
+            marked: { blank: 0, marked: 0, review: 0 },
+            review: { blank: 0, marked: 0, review: 0 },
+        },
+        wrongMarks: 0,
+        reviewReasons: {
+            coverage: 0,
+            uncertain: 0,
+            close_single: 0,
+            too_many_marks: 0,
+            curve_ambiguous: 0,
+            curve_occlusion: 0,
+            curve_evidence: 0,
+            curve_resource: 0,
+        },
+        unsafeAcceptances: 0,
+    };
+}
+function labelSignature(result) {
+    return [result.kind, ...[...result.marks].sort()].join(":");
+}
+function compare(label, direct, candidate, alternates, sampleId, group, examples) {
+    const wanted = labelSignature(label);
+    const actual = labelSignature(candidate);
+    group.confusion[label.kind][candidate.kind]++;
+    for (const reason of candidate.reasons) {
+        group.reviewReasons[reason]++;
+    }
+    let mismatch = actual !== wanted;
+    let expectedDetail = wanted;
+    let actualDetail = actual;
+    if (label.curve && candidate.curve) {
+        const curve = candidate.curve;
+        if (label.curve.score !== undefined && curve.grade.score !== label.curve.score) {
+            mismatch = true;
+            expectedDetail = `curve-score:${label.curve.score}`;
+            actualDetail = `curve-score:${curve.grade.score}`;
+        }
+        if (label.curve.satisfied) {
+            const expectedItems = [...label.curve.satisfied].sort().join(",");
+            const actualItems = [...curve.grade.satisfiedItems].sort().join(",");
+            if (expectedItems !== actualItems) {
+                mismatch = true;
+                expectedDetail = `curve-items:${expectedItems}`;
+                actualDetail = `curve-items:${actualItems}`;
+            }
+        }
+        if (label.curve.status && candidate.kind !== label.curve.status) {
+            mismatch = true;
+            expectedDetail = `curve-status:${label.curve.status}`;
+            actualDetail = `curve-status:${candidate.kind}`;
+        }
+        if (label.curve.reasons) {
+            for (const reason of label.curve.reasons) {
+                if (!candidate.reasons.includes(reason)) {
+                    mismatch = true;
+                    expectedDetail = `curve-reasons:${label.curve.reasons.join("|")}`;
+                    actualDetail = `curve-reasons:${candidate.reasons.join("|")}`;
+                }
+            }
+        }
+        if (label.curve.anchor) {
+            // 锚点样页必须能由当前证据复算出同一结论，不能只证明最高分曲线好看。
+            const anchor = label.curve.anchor;
+            const onEvidence = curve.suggestions.some(suggestion => Math.abs(suggestion.x - anchor.x) <= 2 && Math.abs(suggestion.y - anchor.y) <= 2)
+                || curve.best.trace?.some(point => Math.abs(point.x - anchor.x) <= 1 && Math.abs(point.y - anchor.y) <= 2)
+                || curve.candidates.some(candidateEntry => candidateEntry.representative.some(point => Math.abs(point.x - anchor.x) <= 2 && Math.abs(point.y - anchor.y) <= 2));
+            if (!onEvidence) {
+                mismatch = true;
+                expectedDetail = `curve-anchor:${anchor.x},${anchor.y}`;
+                actualDetail = "anchor-not-explained";
+            }
+        }
+    }
+    if (mismatch) {
+        group.labelMismatches++;
+        if (!label.curve && label.kind === "marked" && candidate.kind === "marked") {
+            group.wrongMarks++;
+        }
+        if (candidate.kind !== "review") {
+            group.unsafeAcceptances++;
+        }
+        if (examples.length < 24) {
+            examples.push({ page: sampleId, question: label.question, reason: "label", expected: expectedDetail, actual: actualDetail });
+        }
+    }
+    // 数值证据、掩码计数、原因和选项顺序都是返回契约的一部分。
+    const referenceFingerprint = digest(direct);
+    const kernelMismatch = [candidate, ...alternates].map(digest).find(hash => hash !== referenceFingerprint);
+    if (kernelMismatch) {
+        group.kernelMismatches++;
+        if (examples.length < 24) {
+            examples.push({
+                page: sampleId,
+                question: label.question,
+                reason: "kernel",
+                expected: referenceFingerprint,
+                actual: kernelMismatch,
+            });
+        }
+    }
+}
+function coverageBlockers(summary, groups) {
+    const blockers = [];
+    for (const name of GROUPS) {
+        const group = groups[name];
+        if (!group.pages) {
+            blockers.push(`missing_group:${name}`);
+        }
+        if (group.labelMismatches) {
+            blockers.push(`label_mismatch:${name}`);
+        }
+        if (group.kernelMismatches) {
+            blockers.push(`kernel_mismatch:${name}`);
+        }
+    }
+    for (const label of LABELS) {
+        if (!summary.labels[label]) {
+            blockers.push(`missing_label:${label}`);
+        }
+    }
+    return blockers;
+}
+function totals(results) {
+    let visits = 0;
+    let peak = 0;
+    for (const page of results) {
+        visits += page.pixelVisits;
+        peak = Math.max(peak, page.scratchBytes);
+    }
+    return { visits, peak };
+}
+export function qualify(suite, summary, layout, kernel, budget) {
+    const pages = suite.samples.map(sample => sample.page);
+    const reference = planPages(layout, pages, "sparse", budget);
+    const candidate = planPages(layout, pages, kernel, budget);
+    const additionalPaths = kernel === "auto" ? ["integral", "striped"] : [];
+    const alternates = additionalPaths.map(path => planPages(layout, pages, path, budget));
+    const groups = {
+        clean: emptyGroup(),
+        offset: emptyGroup(),
+        masked: emptyGroup(),
+    };
+    const examples = [];
+    const references = [];
+    const candidates = [];
+    for (let index = 0; index < suite.samples.length; index++) {
+        const sample = suite.samples[index];
+        const direct = runPage(layout, reference[index]);
+        const result = runPage(layout, candidate[index]);
+        const group = groups[sample.group];
+        const parity = alternates.map(path => path[index].kernel === result.kernel
+            ? result : runPage(layout, path[index]));
+        group.pages++;
+        group.questions += sample.labels.length;
+        const labels = new Map(sample.labels.map(label => [label.question, label]));
+        for (let position = 0; position < result.questions.length; position++) {
+            const item = result.questions[position];
+            compare(labels.get(item.id), direct.questions[position], item, parity.map(page => page.questions[position]), sample.page.id, group, examples);
+        }
+        references.push(direct);
+        candidates.push(result);
+    }
+    const blockers = coverageBlockers(summary, groups);
+    const candidateTotals = totals(candidates);
+    const verified = {
+        suite: summary,
+        layout: { id: layout.id, revision: layout.revision },
+        operatorVersion: OPERATOR_VERSION,
+        ruleVersion: QUALIFICATION_VERSION,
+        budget: { ...budget },
+        kernel,
+        groups,
+        referenceVisits: totals(references).visits,
+        candidateVisits: candidateTotals.visits,
+        parityVisits: alternates.flat().reduce((sum, plan) => sum + plan.reservedVisits, 0),
+        checkedKernels: Array.from(new Set(["sparse", kernel, ...additionalPaths])),
+        worstScratchBytes: Math.max(candidateTotals.peak, ...alternates.flat().map(plan => plan.scratchBytes)),
+        passed: blockers.length === 0,
+        blockers,
+        examples,
+    };
+    return { ...verified, certificate: digest(verified) };
+}

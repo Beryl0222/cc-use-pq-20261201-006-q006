@@ -1,7 +1,9 @@
-import { ContractError, conflict, digest, id, missing, object } from "../contract.js";
+import { ContractError, conflict, digest, id, missing, object, reject } from "../contract.js";
 import { DEFAULT_BUDGET, readKernel } from "../operator/execute.js";
 import type { Budget } from "../operator/execute.js";
-import { layoutKey, readLayout, readRef } from "../operator/layout.js";
+import { layoutKey, readLayout, readRef, isCurveQuestion } from "../operator/layout.js";
+import { analyzeCurve, evaluateCurveAnchor } from "../operator/curve.js";
+import type { CurveAnchorReport } from "../operator/curve.js";
 import { profile } from "../operator/profile.js";
 import type { Layout } from "../operator/layout.js";
 import { activate, getLayout, readActivation, readCertificate, releaseUsable } from "../release/catalog.js";
@@ -13,8 +15,8 @@ import type { Qualification } from "../release/verify.js";
 import { executeBatch, readPages, readRun, runHeader } from "./batch.js";
 import type { Run, RunHeader } from "./batch.js";
 import { replayRun } from "./replay.js";
-import { checkReview, readReview, reviewKey, reviewQueue } from "./review.js";
-import type { ReviewInput } from "./review.js";
+import { checkReview, readAnchorCheck, readReview, reviewEvidence, reviewKey, reviewQueue } from "./review.js";
+import type { AnchorCheckRequest, CurveResolution, ReviewInput } from "./review.js";
 import { GENESIS, Journal } from "./journal.js";
 
 interface RegisteredSuite {
@@ -310,7 +312,9 @@ export class Workbench {
   }
 
   submitReview(value: unknown): Registration<ReviewInput> {
-    const input = readReview(value);
+    const parsed = readReview(value);
+    this.refresh();
+    const input = this.prepareCurveReview(parsed);
     return this.transact(() => {
       const run = this.requireRun(input.run);
       const prior = this.reviews.get(run.id)?.get(reviewKey(input));
@@ -325,6 +329,93 @@ export class Workbench {
         event: prior ? undefined : { type: "review", review: input },
       };
     });
+  }
+
+  /** 曲线锚点核对：用调用方保留的原始张量复算当前证据，不写账本。 */
+  anchorCheck(value: unknown): CurveAnchorReport {
+    const request = readAnchorCheck(value);
+    this.refresh();
+    return this.evaluateAnchorRequest(request);
+  }
+
+  /** 回到某题的原始算子判读与已登记标注（重启后仍可查询）。 */
+  reviewDetail(runId: string, pageIdValue: string, questionIdValue: string) {
+    this.refresh();
+    const run = this.requireRun(runId);
+    const pageId = id(pageIdValue, "page");
+    const questionId = id(questionIdValue, "question");
+    const page = run.pages.find(item => item.id === pageId);
+    if (!page) {
+      missing("未找到该批次的页面证据");
+    }
+    const question = page.questions.find(item => item.id === questionId);
+    if (!question) {
+      missing("未找到该页面的题目证据");
+    }
+    const resolution = this.reviews.get(run.id)?.get(reviewKey({ page: page.id, question: question.id })) ?? null;
+    return structuredClone({ run: run.id, page: page.id, question: question.id, original: question, resolution });
+  }
+
+  private evaluateAnchorRequest(request: AnchorCheckRequest): CurveAnchorReport {
+    const run = this.requireRun(request.run);
+    const layout = getLayout(this.layouts, run.layout);
+    const pageResult = run.pages.find(page => page.id === request.page);
+    const decision = pageResult?.questions.find(question => question.id === request.question);
+    if (!pageResult || !decision) {
+      missing("该批次下没有对应的页面与题目");
+    }
+    if (reviewEvidence(run, request.page, decision) !== request.evidence) {
+      conflict("查看的证据与原结果不一致");
+    }
+    const spec = layout.questions.find(question => question.id === decision.id);
+    if (!decision.curve || !spec || !isCurveQuestion(spec)) {
+      reject("该题不是曲线题，不能进行轨迹锚点核对");
+    }
+    if (request.tensor.id !== request.page) {
+      reject("锚点复算张量的页面标识与批次页面不一致");
+    }
+    const recomputed = analyzeCurve(spec.curve, request.tensor);
+    if (digest(recomputed) !== digest(decision.curve)) {
+      conflict("提供的张量不能复算该题当前曲线证据，不能借用其他页面或已改变的判读规则");
+    }
+    return evaluateCurveAnchor(spec.curve, request.tensor, request.anchor);
+  }
+
+  private prepareCurveReview(parsed: ReviewInput): ReviewInput {
+    const { tensor: _tensor, ...withoutTensor } = parsed;
+    if (!parsed.anchor) {
+      return withoutTensor;
+    }
+    if (!parsed.tensor) {
+      if (parsed.curve) {
+        return withoutTensor;
+      }
+      reject("曲线锚点登记需要提供原始页张量，以便按当前证据复算");
+    }
+    const report = this.evaluateAnchorRequest({
+      run: parsed.run,
+      page: parsed.page,
+      question: parsed.question,
+      evidence: parsed.evidence,
+      anchor: parsed.anchor,
+      tensor: parsed.tensor,
+    });
+    if (report.verdict === "unsupported") {
+      throw new ContractError("curve_anchor_unsupported", report.reason ?? "证据无法支持该标注位置", 422);
+    }
+    const resolution: CurveResolution = {
+      verdict: report.verdict,
+      signature: report.grade?.signature ?? null,
+      score: report.grade?.score ?? null,
+      total: report.grade?.total ?? 0,
+      satisfiedItems: report.grade?.satisfiedItems ?? [],
+      compatibleSignatures: report.compatibleSignatures,
+      anchor: { ...parsed.anchor },
+    };
+    const kind: ReviewInput["kind"] = report.verdict === "sufficient"
+      ? (report.grade && report.grade.score > 0 ? "marked" : "blank")
+      : "review";
+    return { ...withoutTensor, kind, curve: resolution };
   }
 
   queue(runId: string, offset: number, limit: number, pendingOnly: boolean) {
